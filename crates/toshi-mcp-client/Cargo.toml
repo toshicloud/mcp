@@ -1,0 +1,29 @@
+[package]
+name = "toshi-mcp-client"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Hardened synchronous Model Context Protocol client: Streamable HTTP, OAuth 2.1, catalog pinning and elicitation, with no async runtime"
+readme = "README.md"
+keywords = ["mcp", "model-context-protocol", "json-rpc", "oauth", "client"]
+categories = ["api-bindings", "network-programming"]
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE-*"]
+autotests = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.11.1", default-features = false }
+toshi-egress-policy = "0.3.0"
+toshi-json-schema = "0.1.0"
+toshi-text-sanitize = "0.1.0"
+
+[lints]
+workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
