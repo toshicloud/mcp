@@ -153,6 +153,24 @@ fn input_required_is_cancelled_without_waiting() {
 }
 
 #[test]
+fn a_caller_that_cancels_as_the_task_ends_still_has_it_stopped_at_the_server() {
+    let world = with_task(json!({ "taskId": "t1", "status": "input_required" }));
+    let acme = world.server("acme");
+    // Cancelled from the second look after the call went out, which is after its answer came.
+    let looked = std::cell::Cell::new(false);
+    let cancelled = || !acme.sent("tools/call").is_empty() && looked.replace(true);
+    world
+        .on_until("acme", &cancelled, |opened, _, cancelled| {
+            Ok(opened
+                .client
+                .call_tool("run", json!({}), 60_000, cancelled)?)
+        })
+        .expect_err("needs input");
+    assert!(cancelled());
+    assert_eq!(acme.sent("tasks/cancel").len(), 1);
+}
+
+#[test]
 fn caller_cancellation_stops_the_poll_and_the_remote_task() {
     let world = with_task(json!({
         "taskId": "t1", "status": "working", "cancel_on_poll": 1,

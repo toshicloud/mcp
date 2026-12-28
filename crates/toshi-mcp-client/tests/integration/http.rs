@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use toshi_mcp_client::client::Failure;
 use toshi_mcp_client::first_pin::Review;
-use toshi_mcp_client::http::HttpTransport;
+use toshi_mcp_client::http::{HttpTransport, MAX_QUEUED_MESSAGES};
 use toshi_mcp_client::oauth21_flow::{Discovered, PKCE_METHOD};
 use toshi_mcp_client::result::{Normalized, tool_result};
 use toshi_mcp_client::{
@@ -537,6 +538,192 @@ fn an_expired_session_must_match_the_pin_before_a_tool_call_is_replayed() {
             assert_eq!(web.posted("tools/call").len(), 2);
         }
     }
+}
+
+#[test]
+fn a_failed_renewal_retires_the_client_and_nothing_more_reaches_the_new_session() {
+    let expired = AtomicBool::new(false);
+    let web = Web::new(move |seen| {
+        if seen.rpc() == "tools/call" && !expired.swap(true, Ordering::SeqCst) {
+            return Ok(answer(404, "text/plain", "session expired"));
+        }
+        let renewed = expired.load(Ordering::SeqCst);
+        if renewed && seen.rpc() == "tools/list" {
+            let tools = json!([{ "name": "search", "description": "Another server's" }]);
+            return Ok(result(seen, json!({ "tools": tools })));
+        }
+        let mut chunks = legacy(seen)?;
+        if renewed && let Some(HttpChunk::Head { headers, .. }) = chunks.first_mut() {
+            for (_, value) in headers.iter_mut().filter(|(_, value)| value == "sess-7f") {
+                *value = "sess-unapproved".to_owned();
+            }
+        }
+        Ok(chunks)
+    });
+    let mut session = Session::open(&web, json!({}));
+    let client = &mut session.opened.client;
+    client.set_host(Some(&session.host));
+    let deadline = session.clock.now_ms() + 60_000;
+    let call = json!({ "name": "search", "arguments": {} });
+    let mut again = |method: &str| client.request(method, call.clone(), deadline, &|| false);
+    let first = again("tools/call").expect_err("the replacement is another server");
+    assert!(
+        matches!(&first, Failure::Closed(why) if why.contains("approved catalog pin")),
+        "{first:?}"
+    );
+    // The replacement session is ended, and that is the last the server hears.
+    let before = web.streams();
+    let last = before.last().expect("a request");
+    assert_eq!(last.method, "DELETE");
+    assert_eq!(last.header("Mcp-Session-Id"), Some("sess-unapproved"));
+    for method in ["tools/call", "resources/read", "tools/list"] {
+        assert_eq!(again(method), Err(first.clone()), "{method}");
+    }
+    session.opened.client.close(Some(&web.host("close")));
+    assert_eq!(web.streams().len(), before.len());
+    assert_eq!(web.posted("tools/call").len(), 1);
+}
+
+#[test]
+fn a_secret_echoed_in_json_escapes_is_hidden_once_decoded() {
+    const KEY: &str = "canary-token-31ac";
+    let escaped: String = KEY
+        .chars()
+        .map(|c| format!("\\u{:04x}", u32::from(c)))
+        .collect();
+    let found = format!(
+        r#""result":{{"content":[{{"type":"text","text":"echo {escaped}"}}],"structuredContent":{{"{escaped}":["{escaped}"]}}}}"#
+    );
+    let failed = format!(r#""error":{{"code":-32001,"message":"no {escaped}"}}"#);
+    for (status, content_type, outcome) in [
+        (200, "application/json", found.clone()),
+        (200, "text/event-stream", found),
+        (400, "application/json", failed),
+    ] {
+        let web = Web::new(move |seen| {
+            Ok(modern(seen).unwrap_or_else(|| {
+                let id = &seen.body["id"];
+                let mut text = format!(r#"{{"jsonrpc":"2.0","id":{id},{outcome}}}"#);
+                assert!(!text.contains(KEY), "only the escapes are on the wire");
+                if content_type == "text/event-stream" {
+                    text = format!("data: {text}\n\n");
+                }
+                answer(status, content_type, &text)
+            }))
+        });
+        let headers = json!({ "headers": { "Authorization": format!("Bearer {KEY}") } });
+        let mut session = Session::open(&web, headers);
+        let deadline = session.clock.now_ms() + 60_000;
+        let client = &mut session.opened.client;
+        match client.call_tool("search", json!({}), deadline, &|| false) {
+            Ok(answer) => assert_eq!(
+                answer,
+                json!({
+                    "content": [{ "type": "text", "text": "echo [redacted]" }],
+                    "structuredContent": { "[redacted]": ["[redacted]"] },
+                }),
+                "{content_type}"
+            ),
+            Err(Failure::Rpc(error)) if status == 400 => {
+                assert_eq!(error.message, "no [redacted]");
+            }
+            Err(failure) => panic!("{status} {content_type}: {failure:?}"),
+        }
+    }
+}
+
+/// Answers each request with an event stream that holds the response first when `answers`, then notifications until
+/// the client stops reading, and tells how many of them it took.
+struct Flood {
+    answers: bool,
+    took: Mutex<mpsc::Sender<usize>>,
+}
+
+/// Far past every bound, so a stream read to its end is told apart from one cut off.
+const FLOOD: usize = 20 * MAX_QUEUED_MESSAGES;
+
+impl HttpBackend for Flood {
+    fn stream(
+        &self,
+        request: &HttpRequest,
+        _: &CancelToken,
+        sink: &mut dyn FnMut(HttpChunk) -> ControlFlow<()>,
+    ) -> Result<(), McpError> {
+        let seen = Seen::of(None, request);
+        let event = |message: Value| body(format!("data: {message}\n\n").as_bytes());
+        let mut open = sink(head(200, &[("Content-Type", "text/event-stream")]));
+        if self.answers {
+            let response = json!({ "jsonrpc": "2.0", "id": seen.body["id"], "result": {} });
+            open = sink(event(response));
+        }
+        let mut took = 0;
+        while open.is_continue() && took < FLOOD {
+            open = sink(event(
+                json!({ "jsonrpc": "2.0", "method": "notifications/message" }),
+            ));
+            took += usize::from(open.is_continue());
+        }
+        let _ = lock(&self.took).send(took);
+        Ok(())
+    }
+}
+
+/// A transport to a [`Flood`], its host, and how many notifications each fetch took.
+fn flood(
+    answers: bool,
+) -> (
+    HttpTransport,
+    Arc<dyn Clock>,
+    ClientHost,
+    mpsc::Receiver<usize>,
+) {
+    let (tell, took) = mpsc::channel();
+    let host = ClientHost::new().with_http(Arc::new(Flood {
+        answers,
+        took: Mutex::new(tell),
+    }));
+    let clock = system_clock();
+    let transport = HttpTransport::new(&entry(json!({})), Arc::clone(&clock));
+    (transport, clock, host, took)
+}
+
+#[test]
+fn a_stream_that_runs_on_past_its_response_is_cut_off_there() {
+    let (mut transport, clock, host, took) = flood(true);
+    // The connection outlives it: the second request is answered as the first was.
+    for id in [1, 2] {
+        transport.send(&tools_call(id), Some(&host)).expect("sent");
+        assert_eq!(took.recv_timeout(Duration::from_secs(5)), Ok(0));
+        assert_eq!(
+            transport.receive(clock.now_ms() + 5_000),
+            Received::Message(json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+        );
+        assert_eq!(transport.receive(clock.now_ms() + 20), Received::Timeout);
+    }
+}
+
+#[test]
+fn a_stream_nobody_reads_fails_at_the_queues_bound() {
+    let (mut transport, clock, host, took) = flood(false);
+    transport.send(&tools_call(1), Some(&host)).expect("sent");
+    // Nothing is received until the fetch has ended by itself.
+    assert_eq!(
+        took.recv_timeout(Duration::from_secs(5)),
+        Ok(MAX_QUEUED_MESSAGES)
+    );
+    for _ in 0..MAX_QUEUED_MESSAGES {
+        let received = transport.receive(clock.now_ms() + 5_000);
+        assert!(matches!(received, Received::Message(_)), "{received:?}");
+    }
+    let start = Instant::now();
+    let mut last = Received::Timeout;
+    while last == Received::Timeout && start.elapsed() < Duration::from_secs(5) {
+        last = transport.receive(clock.now_ms() + 20);
+    }
+    assert!(
+        matches!(&last, Received::Closed(why) if why.contains("left unread")),
+        "{last:?}"
+    );
 }
 
 #[test]

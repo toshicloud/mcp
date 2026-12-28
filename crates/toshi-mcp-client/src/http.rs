@@ -2,7 +2,10 @@
 //!
 //! Each message the client sends is one POST to the entry's `url`, read on a thread of its own: a JSON answer is one
 //! message, an event stream (`text/event-stream`) is one message per `data` event, and a `202` carries none. Every
-//! message the server sends comes back through one channel, which [`Transport::receive`] waits on. Every request
+//! message the server sends comes back through one bounded queue, which [`Transport::receive`] waits on: a stream that
+//! leaves more than [`MAX_QUEUED_MESSAGES`] or [`MAX_QUEUED_BYTES`] unread fails, and one is read no further than the
+//! response to its own request. Secrets are hidden in the bytes read and again in the decoded message, so a JSON escape
+//! doesn't carry one past the redactor. Every request
 //! carries `MCP-Protocol-Version` once a version is set, and a legacy server's `Mcp-Session-Id` once it gave one, which
 //! [`Transport::close`] ends with a DELETE under the closing call's host, waited on for up to [`CLOSE_MS`] before the
 //! close returns. An answer that isn't 2xx and holds no JSON-RPC message becomes an error
@@ -33,7 +36,7 @@
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -62,6 +65,10 @@ pub const MAX_BODY: usize = 16 << 20;
 /// The same bound under test: 1 KiB, so the tests below reach the cap without allocating 16 MiB in a debug build.
 #[cfg(test)]
 pub const MAX_BODY: usize = 1 << 10;
+/// The most messages the server may leave unread before the stream that sends one more fails.
+pub const MAX_QUEUED_MESSAGES: usize = 512;
+/// The most bytes of event stream messages the same queue holds, as they were on the wire.
+pub const MAX_QUEUED_BYTES: usize = 2 * MAX_BODY;
 /// The header that names the protocol version.
 pub const VERSION_HEADER: &str = "MCP-Protocol-Version";
 /// The header that names a legacy server's session.
@@ -154,7 +161,59 @@ impl Drop for FetchPool {
     }
 }
 
+/// Where the fetch threads leave what the server sent until [`Transport::receive`] takes it. It never makes a fetch
+/// wait, and holds at most [`MAX_QUEUED_MESSAGES`] and [`MAX_QUEUED_BYTES`].
+#[derive(Clone)]
+struct Inbox {
+    /// Each message, with the bytes it counts for.
+    sender: SyncSender<(Received, usize)>,
+    /// The bytes the queued messages count for.
+    bytes: Arc<Mutex<usize>>,
+    /// Why a fetch's outcome was lost to a full queue: the transport reads as closed once the queue is empty.
+    lost: Arc<Mutex<Option<String>>>,
+}
+
+impl Inbox {
+    fn new() -> (Inbox, Receiver<(Received, usize)>) {
+        let (sender, receiver) = mpsc::sync_channel(MAX_QUEUED_MESSAGES);
+        let inbox = Inbox {
+            sender,
+            bytes: Arc::default(),
+            lost: Arc::default(),
+        };
+        (inbox, receiver)
+    }
+
+    /// Queue `received`, which counts for `size` bytes, or say why it doesn't fit.
+    fn push(&self, received: Received, size: usize) -> Result<(), String> {
+        let full = || {
+            format!(
+                "more than {MAX_QUEUED_MESSAGES} messages or {MAX_QUEUED_BYTES} bytes left unread"
+            )
+        };
+        let mut held = lock(&self.bytes);
+        if *held + size > MAX_QUEUED_BYTES {
+            return Err(full());
+        }
+        self.sender.try_send((received, size)).map_err(|_| full())?;
+        *held += size;
+        Ok(())
+    }
+
+    /// Queue a fetch's outcome. There is one per fetch, its body already capped, so it counts for no bytes; one that
+    /// doesn't fit is never dropped in silence.
+    fn finish(&self, outcome: Received) {
+        if let Err(why) = self.push(outcome, 0) {
+            lock(&self.lost).get_or_insert(format!("the fetch failed: {why}"));
+        }
+    }
+}
+
 /// One server over streamable HTTP.
+///
+/// **One principal.** A transport keeps the server's `Mcp-Session-Id` and the OAuth bearer token a `401` found, and
+/// sends both on every later request, whichever [`ClientHost`] that request runs under. An embedder that serves
+/// distinct users or principals must give each its own transport.
 pub struct HttpTransport {
     /// The host the last send ran under, the calling call's own: each send replaces it. A close outside every call
     /// sends a legacy session's DELETE through its detached backend ([`HttpBackend::detached`]).
@@ -164,8 +223,8 @@ pub struct HttpTransport {
     version: Option<String>,
     sessions: bool,
     session: Arc<Mutex<Option<String>>>,
-    sender: Sender<Received>,
-    receiver: Receiver<Received>,
+    inbox: Inbox,
+    receiver: Receiver<(Received, usize)>,
     clock: Arc<dyn Clock>,
     /// The fetches still reading: the id of the request each carries (none for a notification or an answer), the
     /// token that stops it, and whether its thread ended.
@@ -264,7 +323,7 @@ impl HttpTransport {
     /// A transport to `entry`'s `url`, sending its `headers` (except the six this transport sets itself), whose
     /// waits run on `clock`. It starts on the modern protocol version, and takes its host on each send.
     pub fn new(entry: &Entry, clock: Arc<dyn Clock>) -> HttpTransport {
-        let (sender, receiver) = mpsc::channel();
+        let (inbox, receiver) = Inbox::new();
         let headers = entry
             .config
             .headers
@@ -281,7 +340,7 @@ impl HttpTransport {
             version: Some(MODERN.to_string()),
             sessions: false,
             session: Arc::new(Mutex::new(None)),
-            sender,
+            inbox,
             receiver,
             clock,
             fetches: Vec::new(),
@@ -405,11 +464,48 @@ impl Events {
     }
 }
 
-fn message_of(text: &str) -> Received {
-    match serde_json::from_str::<Value>(text) {
-        Ok(value) => Received::Message(value),
-        Err(_) => Received::Unreadable("text that isn't JSON".to_string()),
+/// Hides every secret in `value`'s strings and object keys. The bytes were redacted before they were decoded, but a
+/// secret written with JSON escapes (`\u0061`) only reads as one after.
+fn redact_value(value: &mut Value, redactor: &SecretRedactor) {
+    match value {
+        Value::String(text) if redactor.contains_secret(text.as_bytes()) => {
+            *text = redactor.redact_str(text);
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_value(item, redactor);
+            }
+        }
+        Value::Object(map) => {
+            if map
+                .keys()
+                .any(|key| redactor.contains_secret(key.as_bytes()))
+            {
+                *map = std::mem::take(map)
+                    .into_iter()
+                    .map(|(key, value)| (redactor.redact_str(&key), value))
+                    .collect();
+            }
+            for item in map.values_mut() {
+                redact_value(item, redactor);
+            }
+        }
+        _ => {}
     }
+}
+
+/// The JSON `text` holds, its secrets hidden.
+fn decode(text: &[u8], redactor: &SecretRedactor) -> Option<Value> {
+    let mut value = serde_json::from_slice(text).ok()?;
+    redact_value(&mut value, redactor);
+    Some(value)
+}
+
+fn message_of(text: &[u8], redactor: &SecretRedactor) -> Received {
+    decode(text, redactor).map_or_else(
+        || Received::Unreadable("text that isn't JSON".to_string()),
+        Received::Message,
+    )
 }
 
 /// What one fetch's thread keeps while it reads.
@@ -418,16 +514,20 @@ struct Reading {
     stream: bool,
     body: Vec<u8>,
     events: Events,
+    /// The stream gave the response to its own request, so nothing after it is read.
+    answered: bool,
     failed: Option<String>,
     www_authenticate: Option<String>,
 }
 
-/// What a fetch's thread reads its answers with: the calling call's host and its backend, the channel messages go
-/// back on, and the legacy session it reads and keeps.
+/// What a fetch's thread reads its answers with: the id of the request it carries, the calling call's host and its
+/// backend, the queue messages go back on, and the legacy session it reads and keeps.
 struct Fetcher {
+    /// `None` for a notification or an answer.
+    id: Option<Value>,
     host: ClientHost,
     http: Arc<dyn HttpBackend>,
-    sender: Sender<Received>,
+    inbox: Inbox,
     session: Arc<Mutex<Option<String>>>,
     sessions: bool,
     had_session: bool,
@@ -435,6 +535,35 @@ struct Fetcher {
 }
 
 impl Fetcher {
+    /// Whether `message` is the response to the request this fetch carries.
+    fn answers(&self, message: &Received) -> bool {
+        matches!(message, Received::Message(value)
+            if self.id.is_some() && value.get("id") == self.id.as_ref() && value.get("method").is_none())
+    }
+
+    /// Queues each of an event stream's `payloads`, and breaks at the response to this fetch's own request or at the
+    /// first that doesn't fit. A stream has nothing to say past its response, so a server that goes on is cut off.
+    fn deliver(
+        &self,
+        payloads: Vec<String>,
+        redactor: &SecretRedactor,
+        reading: &mut Reading,
+    ) -> ControlFlow<()> {
+        for payload in payloads {
+            let message = message_of(payload.as_bytes(), redactor);
+            let answered = self.answers(&message);
+            if let Err(full) = self.inbox.push(message, payload.len()) {
+                reading.failed = Some(full);
+                return ControlFlow::Break(());
+            }
+            if answered {
+                reading.answered = true;
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
     /// One send of `request`: each message an event stream carries goes back as it is read, through `redactor`, and
     /// the rest of the answer is kept in the [`Reading`]. `notice` is told when the head comes.
     fn once(
@@ -448,6 +577,7 @@ impl Fetcher {
             stream: false,
             body: Vec::new(),
             events: Events::default(),
+            answered: false,
             failed: None,
             www_authenticate: None,
         };
@@ -455,7 +585,7 @@ impl Fetcher {
             return (Err(McpError::cancelled()), reading);
         }
         let mut stream_redactor = redactor.streaming();
-        let (sender, session) = (&self.sender, &self.session);
+        let session = &self.session;
         let ended = self.http.stream(request, &self.stop, &mut |chunk| {
             match chunk {
                 HttpChunk::Head { status, headers } => {
@@ -487,11 +617,7 @@ impl Fetcher {
                             return ControlFlow::Break(());
                         }
                     };
-                    for payload in payloads {
-                        if sender.send(message_of(&payload)).is_err() {
-                            return ControlFlow::Break(());
-                        }
-                    }
+                    return self.deliver(payloads, redactor, &mut reading);
                 }
                 HttpChunk::Body(bytes) => {
                     reading.body.extend_from_slice(&bytes);
@@ -505,6 +631,7 @@ impl Fetcher {
         });
         if ended.is_ok()
             && reading.failed.is_none()
+            && !reading.answered
             && reading.stream
             && (200..300).contains(&reading.status)
         {
@@ -512,9 +639,7 @@ impl Fetcher {
             if !tail.is_empty() {
                 match reading.events.push(&tail) {
                     Ok(payloads) => {
-                        for payload in payloads {
-                            let _ = self.sender.send(message_of(&payload));
-                        }
+                        let _ = self.deliver(payloads, redactor, &mut reading);
                     }
                     Err(failed) => reading.failed = Some(failed),
                 }
@@ -603,6 +728,7 @@ fn outcome(
     };
     let ok = (200..300).contains(&reading.status);
     match (ended, reading.failed) {
+        _ if reading.answered => None,
         (Err(error), _) => Some(Received::Closed(format!(
             "the fetch failed: {}",
             redactor.redact_str(&error.message)
@@ -613,7 +739,10 @@ fn outcome(
         ))),
         (Ok(()), None) if reading.stream && ok => None,
         (Ok(()), None) if redacted_body.iter().all(u8::is_ascii_whitespace) && ok => None,
-        (Ok(()), None) if ok => Some(message_of(&String::from_utf8_lossy(&redacted_body))),
+        (Ok(()), None) if ok => Some(message_of(
+            String::from_utf8_lossy(&redacted_body).as_bytes(),
+            redactor,
+        )),
         (Ok(()), None) if reading.status == 404 && had_session => id.map(|id| {
             Received::Message(json!({
                 "jsonrpc": "2.0",
@@ -628,8 +757,8 @@ fn outcome(
                 "error": unauthenticated(&error, challenge.as_ref(), redactor),
             }))
         }),
-        (Ok(()), None) => match serde_json::from_slice::<Value>(&redacted_body) {
-            Ok(value) if value.get("jsonrpc").is_some() => Some(Received::Message(value)),
+        (Ok(()), None) => match decode(&redacted_body, redactor) {
+            Some(value) if value.get("jsonrpc").is_some() => Some(Received::Message(value)),
             _ => id.map(|id| {
                 let mut err = json!({
                     "code": -32000,
@@ -683,10 +812,12 @@ impl Transport for HttpTransport {
         )?;
         let had_session = self.sessions && lock(&self.session).is_some();
         let (token, done) = (CancelToken::new(), Arc::new(AtomicBool::new(false)));
+        let carried = if is_request { id.clone() } else { None };
         let fetcher = Fetcher {
+            id: carried.clone(),
             host,
             http,
-            sender: self.sender.clone(),
+            inbox: self.inbox.clone(),
             session: Arc::clone(&self.session),
             sessions: self.sessions,
             had_session,
@@ -698,10 +829,7 @@ impl Transport for HttpTransport {
             base_secrets: self.base_secrets.clone(),
         };
         let mut redactor = lock(&self.oauth_state).redactor.clone();
-        let (finished, carried) = (
-            Arc::clone(&done),
-            if is_request { id.clone() } else { None },
-        );
+        let finished = Arc::clone(&done);
         self.pool.execute(Box::new(move || {
             let (mut ended, mut reading) = fetcher.once(&request, &redactor, &mut notice);
             let mut refused = None;
@@ -742,7 +870,7 @@ impl Transport for HttpTransport {
             // A fetch stopped on purpose ends quietly: the request it carried was given up, and its end must not
             // read as the transport closing to the request that comes next.
             if let Some(outcome) = outcome.filter(|_| !fetcher.stop.is_cancelled()) {
-                let _ = fetcher.sender.send(outcome);
+                fetcher.inbox.finish(outcome);
             }
             finished.store(true, Ordering::SeqCst);
         }))?;
@@ -751,9 +879,22 @@ impl Transport for HttpTransport {
         Ok(())
     }
     fn receive(&mut self, until_ms: u64) -> Received {
-        let wait = until_ms.saturating_sub(self.clock.now_ms());
-        match self.receiver.recv_timeout(Duration::from_millis(wait)) {
-            Ok(received) => received,
+        let next = match self.receiver.try_recv() {
+            Ok(next) => Ok(next),
+            Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+            Err(TryRecvError::Empty) => {
+                if let Some(why) = lock(&self.inbox.lost).take() {
+                    return Received::Closed(why);
+                }
+                let wait = until_ms.saturating_sub(self.clock.now_ms());
+                self.receiver.recv_timeout(Duration::from_millis(wait))
+            }
+        };
+        match next {
+            Ok((received, size)) => {
+                *lock(&self.inbox.bytes) -= size;
+                received
+            }
             Err(RecvTimeoutError::Timeout) => Received::Timeout,
             Err(RecvTimeoutError::Disconnected) => {
                 Received::Closed("the transport is gone".to_string())
@@ -827,9 +968,46 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        BoundToken, Events, HttpRequest, MAX_BODY, MAX_ROUTING_HEADER, authorize, reserved,
+        BoundToken, Events, HttpRequest, HttpTransport, MAX_BODY, MAX_QUEUED_BYTES,
+        MAX_QUEUED_MESSAGES, MAX_ROUTING_HEADER, Received, Transport, authorize, reserved,
         routing_headers,
     };
+
+    #[test]
+    fn unread_messages_are_bounded_in_bytes_and_a_lost_outcome_closes_the_transport() {
+        let entry = crate::entry::Entry::new(
+            "web",
+            &json!({ "transport": "shttp", "url": "https://mcp.example.com/mcp" }),
+            crate::entry::Origin::Config,
+            "",
+        )
+        .expect("a valid entry");
+        let clock = std::sync::Arc::new(crate::transport::SystemClock::default());
+        let mut transport = HttpTransport::new(&entry, clock);
+        let inbox = transport.inbox.clone();
+        let message = || Received::Message(json!({}));
+        for _ in 0..MAX_QUEUED_BYTES / MAX_BODY {
+            inbox.push(message(), MAX_BODY).expect("fits");
+        }
+        assert!(inbox.push(message(), 1).is_err(), "one byte past the cap");
+        // Reading one makes room for another.
+        assert_eq!(transport.receive(0), message());
+        inbox.push(message(), MAX_BODY).expect("fits again");
+        while transport.receive(0) != Received::Timeout {}
+
+        for _ in 0..MAX_QUEUED_MESSAGES {
+            inbox.push(message(), 0).expect("fits");
+        }
+        inbox.finish(message());
+        for _ in 0..MAX_QUEUED_MESSAGES {
+            assert_eq!(transport.receive(0), message());
+        }
+        let Received::Closed(why) = transport.receive(0) else {
+            panic!("the lost outcome goes untold");
+        };
+        assert!(why.contains("left unread"), "{why}");
+        assert_eq!(transport.receive(0), Received::Timeout, "told once");
+    }
 
     #[test]
     fn routing_headers_name_the_method_and_a_tool_or_prompt_only_when_header_safe() {

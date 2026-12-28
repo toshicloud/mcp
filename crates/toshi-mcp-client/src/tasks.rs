@@ -86,16 +86,14 @@ fn parse_poll_response(answer: &Value, id: &str) -> Option<TaskState> {
     Some(state)
 }
 
-fn best_effort_cancel(client: &mut Client, task_id: &str, cancelled: &dyn Fn() -> bool) {
+/// Tell the server to stop the task, waiting a short grace for its answer. The caller's own cancel doesn't stop this:
+/// a request already cancelled is never sent, and the task would run on.
+fn best_effort_cancel(client: &mut Client, task_id: &str) {
     // Disarm elicitation before cancelling so a server cannot open prompts during `tasks/cancel`.
     client.disarm_elicitation();
     let grace = client.clock().now_ms().saturating_add(CANCEL_GRACE_MS);
-    let _ = client.request(
-        "tasks/cancel",
-        json!({ "taskId": task_id }),
-        grace,
-        cancelled,
-    );
+    let params = json!({ "taskId": task_id });
+    let _ = client.request("tasks/cancel", params, grace, &|| false);
 }
 
 fn poll(
@@ -159,7 +157,7 @@ pub(crate) fn await_task(
                 )));
             }
             "input_required" => {
-                best_effort_cancel(client, id, cancelled);
+                best_effort_cancel(client, id);
                 return Err(Failure::Protocol(format!(
                     "MCP task {} requires interactive input (unsupported){}",
                     quoted(id),
@@ -168,24 +166,24 @@ pub(crate) fn await_task(
             }
             "working" => {
                 if polls >= MAX_POLLS {
-                    best_effort_cancel(client, id, cancelled);
+                    best_effort_cancel(client, id);
                     return Err(Failure::Timeout);
                 }
                 let answer = match poll(client, &state, deadline, cancelled) {
                     Ok(answer) => answer,
                     Err(Failure::Cancelled) => {
-                        best_effort_cancel(client, id, &|| false);
+                        best_effort_cancel(client, id);
                         return Err(Failure::Cancelled);
                     }
                     Err(Failure::Timeout) => {
-                        best_effort_cancel(client, id, cancelled);
+                        best_effort_cancel(client, id);
                         return Err(Failure::Timeout);
                     }
                     Err(other) => return Err(other),
                 };
                 polls += 1;
                 let Some(next) = parse_poll_response(&answer, id) else {
-                    best_effort_cancel(client, id, cancelled);
+                    best_effort_cancel(client, id);
                     return Err(Failure::Protocol(format!(
                         "MCP task {} returned an invalid task status",
                         quoted(id)
@@ -194,7 +192,7 @@ pub(crate) fn await_task(
                 state = next;
             }
             other => {
-                best_effort_cancel(client, id, cancelled);
+                best_effort_cancel(client, id);
                 return Err(Failure::Protocol(format!(
                     "MCP task {} returned unexpected status {}",
                     quoted(id),

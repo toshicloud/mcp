@@ -10,7 +10,8 @@
 //!
 //! **Deadlines.** A request waits until a fixed time on the [`Clock`]: a message the server sends meanwhile,
 //! `notifications/progress` included, never moves it. When the time runs out, or the caller is cancelled, the client
-//! sends `notifications/cancelled` for the request and gives it up; a late answer to it is dropped unread.
+//! sends `notifications/cancelled` for the request and gives it up; a late answer to it is dropped unread. A request
+//! whose time is already up, or whose caller is already cancelled, is never sent.
 //!
 //! **Strictness.** A message that isn't JSON-RPC 2.0 fails the request it arrived during, with this crate's own
 //! words for what was wrong. A request the server makes is answered: `ping` with `{}`, `elicitation/create`
@@ -103,6 +104,10 @@ impl ClientInfo {
 }
 
 /// One open connection to a server, past its handshake.
+///
+/// **One principal.** A client keeps the server's `Mcp-Session-Id` and the OAuth bearer token its transport found, and
+/// sends both on every later call; [`Client::set_host`] changes neither. An embedder that serves distinct users or
+/// principals must open a separate `Client` for each.
 pub struct Client {
     transport: Box<dyn Transport>,
     clock: Arc<dyn Clock>,
@@ -114,6 +119,8 @@ pub struct Client {
     elicitation_budget: Option<CallBudget>,
     last_call_elicited: bool,
     reconnected: bool,
+    /// Why the client was retired: nothing is sent from then on.
+    closed: Option<String>,
     /// Receipt key and raw digests for the catalog this legacy instance started with.
     renewal_pin: Option<(String, Value)>,
     next_id: i64,
@@ -200,6 +207,7 @@ impl Client {
             elicitation_budget: None,
             last_call_elicited: false,
             reconnected: false,
+            closed: None,
             renewal_pin: None,
             next_id: 0,
             version: MODERN.to_string(),
@@ -350,8 +358,11 @@ impl Client {
         Value::Object(caps)
     }
 
-    /// One message to the transport, under the calling call's host.
+    /// One message to the transport, under the calling call's host; none once the client is retired.
     fn send(&mut self, message: &Value) -> Result<(), String> {
+        if let Some(why) = &self.closed {
+            return Err(why.clone());
+        }
         self.transport.send(message, self.host.as_ref())
     }
 
@@ -482,10 +493,20 @@ impl Client {
         ))
     }
 
+    /// Close the transport for good after a renewal that failed with `failure`: it may hold a replacement session
+    /// nobody approved, which no later request may reach.
+    fn retire(&mut self, failure: Failure) -> Failure {
+        let why = failure.text();
+        self.transport.close(self.host.as_ref());
+        self.closed = Some(why.clone());
+        Failure::Closed(why)
+    }
+
     /// Send request `method` with `params` and wait for its answer until `deadline`.
     ///
     /// On HTTP 404 session expiry ([`crate::http::SESSION_EXPIRED`]) for a legacy sessioned server,
-    /// re-initialize, re-verify the pin and retry once. Never mix list pages across sessions.
+    /// re-initialize, re-verify the pin and retry once. Never mix list pages across sessions. When that fails the client
+    /// is retired: this and every later request is [`Failure::Closed`], and the embedder opens another.
     pub fn request(
         &mut self,
         method: &str,
@@ -505,15 +526,10 @@ impl Client {
                 // A failed renewal must retire the instance, not leave an unverified session
                 // for the next call. Elicitation is not armed during the new handshake.
                 let budget = self.elicitation_budget.take();
-                self.renew(deadline, cancelled)
-                    .map_err(|why| Failure::Closed(why.text()))?;
+                if let Err(failure) = self.renew(deadline, cancelled) {
+                    return Err(self.retire(failure));
+                }
                 self.elicitation_budget = budget;
-                if cancelled() {
-                    return Err(Failure::Cancelled);
-                }
-                if self.clock.now_ms() >= deadline {
-                    return Err(Failure::Timeout);
-                }
                 match self.request_once(method, params, deadline, cancelled) {
                     Err(Failure::Rpc(err)) if err.code == crate::http::SESSION_EXPIRED => {
                         Err(Failure::Closed("replacement session expired".into()))
@@ -532,6 +548,16 @@ impl Client {
         deadline: u64,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Value, Failure> {
+        if let Some(why) = &self.closed {
+            return Err(Failure::Closed(why.clone()));
+        }
+        // Checked before the send: a tool that changes something must not run for a call that is already over.
+        if cancelled() {
+            return Err(Failure::Cancelled);
+        }
+        if self.clock.now_ms() >= deadline {
+            return Err(Failure::Timeout);
+        }
         self.next_id += 1;
         let id = self.next_id;
         let message = jsonrpc::request(id, method, self.with_meta(params));

@@ -90,6 +90,32 @@ fn a_call_cancelled_before_its_server_starts_runs_nothing_and_leaves_nothing_ope
 }
 
 #[test]
+fn a_call_already_cancelled_or_past_its_deadline_is_never_sent() {
+    let world = World::with(&[json!({ "name": "acme", "tools": [{ "name": "x" }] })]);
+    world.runs("acme", "x");
+    let acme = world.server("acme");
+    let before = acme.received();
+    for (is_cancelled, time_left, kind) in [
+        (true, 60_000, ErrorKind::Cancelled),
+        (false, 0, ErrorKind::Timeout),
+    ] {
+        let deadline = world.clock.now_ms() + time_left;
+        let error = world
+            .on_until("acme", &|| is_cancelled, |opened, _, cancelled| {
+                Ok(opened
+                    .client
+                    .call_tool("x", json!({}), deadline, cancelled)?)
+            })
+            .expect_err("already over");
+        assert_eq!(error.kind, kind);
+        assert_eq!(acme.received(), before, "{kind:?}: nothing is sent");
+    }
+    // Twin: the next call runs on the same connection.
+    world.runs("acme", "x");
+    assert_eq!((acme.ran("x"), acme.opened()), (2, 1));
+}
+
+#[test]
 fn a_call_its_caller_cancels_while_it_runs_is_cancelled_at_the_server() {
     let world = World::with(&[
         json!({ "name": "acme", "tools": [{ "name": "slow", "takes_ms": 1000, "cancels": true }, { "name": "x" }] }),
